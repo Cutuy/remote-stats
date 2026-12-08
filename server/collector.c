@@ -7,18 +7,20 @@
 #include <math.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
 
 /* Explicit little-endian wire encoding: no ABI structs, pointers or padding. */
-enum { FRAME_SIZE=1024, TOP_K=5, MAX_CLIENTS=8, MAX_CORES=64 };
+enum { FRAME_SIZE=1024, TOP_K=5, MAX_CLIENTS=8, MAX_CORES=64, MAX_LISTENERS=4, NAME_CACHE=32 };
 typedef struct { uint64_t total, idle; } CPU;
 typedef struct { uint32_t pid, cpu; uint64_t ticks, start, rss; char name[40]; } Proc;
 typedef struct {
@@ -32,6 +34,9 @@ static volatile sig_atomic_t running=1;
 /* 0 unknown, 1 performance, 2 efficiency. No frequency/SMT guesses. */
 static uint8_t core_kind[MAX_CORES];
 static uint16_t physical_cores[3];
+/* WSL: set when the kernel reports Microsoft; tunes NIC selection and /init naming. */
+static int wsl, rich_names=1;
+static uid_t self_uid;
 static void stop(int sig) { (void)sig; running=0; }
 static double mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return t.tv_sec+t.tv_nsec/1e9; }
 static void put16(uint8_t *b,int o,uint16_t n) { b[o]=n; b[o+1]=n>>8; }
@@ -135,6 +140,7 @@ static void read_io(Sample *s) {
         if(sscanf(line," %63[^:]: %llu %*u %*u %*u %*u %*u %*u %*u %llu",name,&rx,&tx)!=3)continue;
         snprintf(path,sizeof path,"/sys/class/net/%s/device",name);
         if(access(path,F_OK))continue; /* Physical NICs only, avoids bridge/VPN double-counting. */
+        if(wsl&&!strcmp(name,"loopback0"))continue; /* WSL mirrored-mode loopback has a device node. */
         s->rx+=rx;s->tx+=tx;
     }fclose(f);}
     f=openfile("/proc/diskstats");
@@ -145,6 +151,87 @@ static void read_io(Sample *s) {
         if(access(path,F_OK)||!strncmp(name,"loop",4)||!strncmp(name,"ram",3)||!strncmp(name,"dm-",3)||!strncmp(name,"md",2))continue;
         s->rd+=rd*512;s->wr+=wr*512;
     }fclose(f);}
+}
+/*
+ * Display names. comm is 15 bytes and often unhelpful ("node-MainThread",
+ * version-named binaries, truncated daemons), so the ten published processes
+ * are renamed from cheap metadata: their systemd service, else the executable
+ * basename when comm looks truncated or generic. Never the command line, which
+ * can contain secrets (WSL's own /init helpers are the one argv[0]-only case).
+ * Only the top-10 are resolved, cached by PID+start time: steady state does no
+ * extra reads.
+ */
+typedef struct { uint32_t pid; uint64_t start; char name[40]; } Named;
+static Named name_cache[NAME_CACHE];
+static unsigned name_next;
+static int read_small(const char *path,char *out,size_t size) {
+    int fd=open(path,O_RDONLY|O_CLOEXEC);if(fd<0)return -1;
+    ssize_t n=read(fd,out,size-1);close(fd);if(n<0)return -1;out[n]=0;return (int)n;
+}
+static int systemd_unit(uint32_t pid,char *out,size_t size) {
+    char path[48],buf[1024];snprintf(path,sizeof path,"/proc/%u/cgroup",pid);
+    if(read_small(path,buf,sizeof buf)<=0)return 0;
+    char *line=strstr(buf,"0::");if(!line)return 0;line+=3;
+    char *end=strchr(line,'\n');if(end)*end=0;
+    const char *best=NULL;size_t best_len=0;
+    for(char *seg=line;seg&&*seg;){
+        char *slash=strchr(seg,'/');size_t len=slash?(size_t)(slash-seg):strlen(seg);
+        /* The innermost service wins; user@UID.service is the manager, not a workload. */
+        if(len>8&&!memcmp(seg+len-8,".service",8)&&strncmp(seg,"user@",5)){best=seg;best_len=len-8;}
+        seg=slash?slash+1:NULL;
+    }
+    if(!best||!best_len)return 0;
+    if(best_len>=size)best_len=size-1;
+    memcpy(out,best,best_len);out[best_len]=0;return 1;
+}
+static int exe_name(uint32_t pid,char *out,size_t size) {
+    char path[48],target[512];snprintf(path,sizeof path,"/proc/%u/exe",pid);
+    ssize_t n=readlink(path,target,sizeof target-1);
+    if(n>0){target[n]=0;char *deleted=strstr(target," (deleted)");if(deleted)*deleted=0;}
+    else {
+        /* A sandboxed service (its own user namespace) cannot read exe links. Fall back
+         * to argv[0] only, cut at the first space: never the arguments, and a
+         * setproctitle()-style title collapses to its first word. */
+        snprintf(path,sizeof path,"/proc/%u/cmdline",pid);
+        if(read_small(path,target,sizeof target)<=0)return 0;
+        target[strcspn(target," ")]=0;
+    }
+    char *base=strrchr(target,'/');if(!base||!base[1])return 0;
+    /* Versioned installs (".../some-tool/1.2.3-…") read better as their directory. */
+    if(isdigit((unsigned char)base[1])&&base>target){*base=0;char *dir=strrchr(target,'/');if(dir&&dir[1])base=dir;}
+    snprintf(out,size,"%s",base+1);return 1;
+}
+static void user_suffix(uint32_t pid,char *name,size_t size) {
+    static uid_t last_uid=(uid_t)-1;static char last_user[32];
+    char path[32];struct stat st;snprintf(path,sizeof path,"/proc/%u",pid);
+    /* Tag other people's processes; root and system daemons are self-evident. */
+    if(stat(path,&st)||st.st_uid==self_uid||st.st_uid<1000||st.st_uid==65534)return;
+    if(st.st_uid!=last_uid){
+        struct passwd *pw=getpwuid(st.st_uid);
+        if(pw)snprintf(last_user,sizeof last_user,"%s",pw->pw_name);else snprintf(last_user,sizeof last_user,"%u",(unsigned)st.st_uid);
+        last_uid=st.st_uid;
+    }
+    size_t len=strlen(name);if(len+2+strlen(last_user)<size)snprintf(name+len,size-len,"@%s",last_user);
+}
+static void display_name(Proc *p) {
+    for(unsigned i=0;i<NAME_CACHE;i++)if(name_cache[i].pid==p->pid&&name_cache[i].start==p->start){memcpy(p->name,name_cache[i].name,40);return;}
+    char name[40];memcpy(name,p->name,40);name[39]=0;
+    size_t comm_len=strlen(name);
+    const char *thread=strstr(name,"-MainThread");
+    if(systemd_unit(p->pid,name,sizeof name)){}
+    else if(wsl&&p->pid!=1&&!strcmp(name,"init")){
+        /* WSL's /init personas (plan9, Relay, SessionLeader) share comm "init". */
+        char path[48],argv0[64];snprintf(path,sizeof path,"/proc/%u/cmdline",p->pid);
+        if(read_small(path,argv0,sizeof argv0)>0){argv0[strcspn(argv0,"(")]=0;char *b=strrchr(argv0,'/');b=b?b+1:argv0;if(*b){if(strlen(b)>sizeof name-5)b[sizeof name-5]=0;memcpy(name,"wsl:",4);memcpy(name+4,b,strlen(b)+1);}}
+    }
+    else if(comm_len==15||thread||isdigit((unsigned char)name[0])){
+        char exe[40];if(exe_name(p->pid,exe,sizeof exe))memcpy(name,exe,40);
+        else if(thread)name[thread-name]=0;
+    }
+    user_suffix(p->pid,name,sizeof name);
+    for(size_t i=0;name[i];i++)if((unsigned char)name[i]<32||name[i]==127)name[i]='?';
+    memset(p->name,0,40);memcpy(p->name,name,strlen(name));
+    Named *slot=&name_cache[name_next++%NAME_CACHE];slot->pid=p->pid;slot->start=p->start;memcpy(slot->name,p->name,40);
 }
 static void insert_top(Proc **top,Proc *p,int cpu) {
     for(int i=0;i<TOP_K;i++)if(!top[i]||(cpu?p->cpu>top[i]->cpu:p->rss>top[i]->rss)){
@@ -192,7 +279,7 @@ static void collect(uint8_t *b,uint32_t interval) {
     read_processes(&current);put32(b,36,(uint32_t)current.count);
     Proc *cpu[TOP_K]={0},*mem[TOP_K]={0};
     for(size_t i=0;i<current.count;i++){insert_top(cpu,&current.procs[i],1);insert_top(mem,&current.procs[i],0);}
-    for(int i=0;i<2*TOP_K;i++){Proc *p=i<TOP_K?cpu[i]:mem[i-TOP_K];if(!p)continue;int o=384+i*64;put32(b,o,p->pid);put32(b,o+4,p->cpu);put64(b,o+8,p->rss);put64(b,o+16,p->start);memcpy(b+o+24,p->name,40);}
+    for(int i=0;i<2*TOP_K;i++){Proc *p=i<TOP_K?cpu[i]:mem[i-TOP_K];if(!p)continue;int o=384+i*64;if(rich_names)display_name(p);put32(b,o,p->pid);put32(b,o+4,p->cpu);put64(b,o+8,p->rss);put64(b,o+16,p->start);memcpy(b+o+24,p->name,40);}
     put64(b,144,(uint64_t)((mono()-began)*1e6));
 }
 static void send_frame(int *fd,const uint8_t *b) {
@@ -201,45 +288,69 @@ static void send_frame(int *fd,const uint8_t *b) {
     /* A slow reader must never delay sampling; reconnect on a short write. */
     if(sent!=FRAME_SIZE){close(*fd);*fd=-1;}
 }
+static int detect_wsl(void) {
+    char buf[256];
+    if(read_small("/proc/sys/kernel/osrelease",buf,sizeof buf)<=0)return 0;
+    for(char *c=buf;*c;c++)*c=(char)tolower((unsigned char)*c);
+    return strstr(buf,"microsoft")!=NULL;
+}
 int main(int argc,char **argv) {
     int port=47391;uint32_t interval=2000;int once=0;
+    const char *binds[MAX_LISTENERS];int nbinds=0;wsl=detect_wsl();
     for(int i=1;i<argc;i++){
         if(!strcmp(argv[i],"--once"))once=1;
         else if(!strcmp(argv[i],"--port")&&i+1<argc)port=atoi(argv[++i]);
         else if(!strcmp(argv[i],"--interval-ms")&&i+1<argc)interval=(uint32_t)atoi(argv[++i]);
-        else {fprintf(stderr,"Usage: %s [--port 47391] [--interval-ms 2000] [--once]\n",argv[0]);return 2;}
+        else if(!strcmp(argv[i],"--bind")&&i+1<argc&&nbinds<MAX_LISTENERS)binds[nbinds++]=argv[++i];
+        else if(!strcmp(argv[i],"--plain-names"))rich_names=0;
+        else if(!strcmp(argv[i],"--wsl"))wsl=1;
+        else if(!strcmp(argv[i],"--no-wsl"))wsl=0;
+        else {fprintf(stderr,"Usage: %s [--port 47391] [--interval-ms 2000] [--bind IPv4]... [--plain-names] [--wsl|--no-wsl] [--once]\n",argv[0]);return 2;}
     }
     if(port<1||port>65535||interval<500||interval>60000){fprintf(stderr,"Invalid port or interval (500..60000ms)\n");return 2;}
+    if(!nbinds)binds[nbinds++]="127.0.0.1";
     hz=sysconf(_SC_CLK_TCK);pages=sysconf(_SC_PAGESIZE);if(hz<=0||pages<=0)return 1;
+    self_uid=getuid();
     read_topology();
     signal(SIGINT,stop);signal(SIGTERM,stop);signal(SIGPIPE,SIG_IGN);
     uint8_t frame[FRAME_SIZE];
     if(once){collect(frame,interval);struct timespec t={interval/1000,(interval%1000)*1000000};nanosleep(&t,NULL);collect(frame,interval);return fwrite(frame,1,FRAME_SIZE,stdout)==FRAME_SIZE?0:1;}
-    int listener=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);int yes=1;
-    if(listener<0){perror("socket");return 1;}setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof yes);
-    struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons((uint16_t)port),.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
-    if(bind(listener,(struct sockaddr*)&addr,sizeof addr)||listen(listener,8)){perror("listen");return 1;}
-    fprintf(stderr,"remote-stats listening on 127.0.0.1:%d, %ums, %d-byte frames\n",port,interval,FRAME_SIZE);
-    struct pollfd fds[MAX_CLIENTS+1];fds[0]=(struct pollfd){listener,POLLIN,0};for(int i=1;i<=MAX_CLIENTS;i++)fds[i]=(struct pollfd){-1,POLLIN,0};
+    /* Listeners first, then client slots. Clients never send data; only EOF is read. */
+    enum { CLIENT0=MAX_LISTENERS };
+    struct pollfd fds[MAX_LISTENERS+MAX_CLIENTS];int yes=1;
+    for(int i=0;i<MAX_LISTENERS+MAX_CLIENTS;i++)fds[i]=(struct pollfd){-1,POLLIN,0};
+    for(int i=0;i<nbinds;i++){
+        struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons((uint16_t)port)};
+        if(inet_pton(AF_INET,binds[i],&addr.sin_addr)!=1){fprintf(stderr,"Invalid IPv4 bind address: %s\n",binds[i]);return 2;}
+        int fd=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
+        if(fd<0){perror("socket");return 1;}
+        setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof yes);
+        /* Tailscale/VPN addresses may appear after boot; bind before the interface is up. */
+        setsockopt(fd,IPPROTO_IP,IP_FREEBIND,&yes,sizeof yes);
+        if(bind(fd,(struct sockaddr*)&addr,sizeof addr)||listen(fd,8)){fprintf(stderr,"listen %s:%d: %s\n",binds[i],port,strerror(errno));return 1;}
+        fds[i].fd=fd;
+        fprintf(stderr,"remote-stats listening on %s:%d\n",binds[i],port);
+    }
+    fprintf(stderr,"remote-stats %ums, %d-byte frames, %s names%s\n",interval,FRAME_SIZE,rich_names?"service/exe":"comm",wsl?", WSL":"");
     double next=0;int was_active=0;
     while(running){
-        int active=0;for(int i=1;i<=MAX_CLIENTS;i++)if(fds[i].fd>=0)active++;
+        int active=0;for(int i=CLIENT0;i<CLIENT0+MAX_CLIENTS;i++)if(fds[i].fd>=0)active++;
         if(!active&&was_active){current.time=0;previous.time=0;was_active=0;next=0;}
         int timeout=active?(int)fmax(0,(next-mono())*1000):-1;
-        int result=poll(fds,MAX_CLIENTS+1,timeout);if(result<0){if(errno==EINTR)continue;perror("poll");break;}
-        if(fds[0].revents&POLLIN){
-            int fd;while((fd=accept4(listener,NULL,NULL,SOCK_CLOEXEC|SOCK_NONBLOCK))>=0){
-                setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,&yes,sizeof yes);int slot=0;
-                for(int i=1;i<=MAX_CLIENTS;i++)if(fds[i].fd<0){slot=i;break;}
-                if(slot){fds[slot].fd=fd;if(active&&sequence)send_frame(&fds[slot].fd,frame);active++;}else close(fd);
+        int result=poll(fds,MAX_LISTENERS+MAX_CLIENTS,timeout);if(result<0){if(errno==EINTR)continue;perror("poll");break;}
+        for(int l=0;l<nbinds;l++)if(fds[l].revents&POLLIN){
+            int fd;while((fd=accept4(fds[l].fd,NULL,NULL,SOCK_CLOEXEC|SOCK_NONBLOCK))>=0){
+                setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,&yes,sizeof yes);int slot=-1;
+                for(int i=CLIENT0;i<CLIENT0+MAX_CLIENTS;i++)if(fds[i].fd<0){slot=i;break;}
+                if(slot>=0){fds[slot].fd=fd;fds[slot].revents=0;if(active&&sequence)send_frame(&fds[slot].fd,frame);active++;}else close(fd);
             }
         }
-        for(int i=1;i<=MAX_CLIENTS;i++)if(fds[i].fd>=0&&fds[i].revents){
+        for(int i=CLIENT0;i<CLIENT0+MAX_CLIENTS;i++)if(fds[i].fd>=0&&fds[i].revents){
             char c;ssize_t n=recv(fds[i].fd,&c,1,MSG_DONTWAIT);
             if(n==0||(n<0&&errno!=EAGAIN&&errno!=EWOULDBLOCK)||(fds[i].revents&(POLLHUP|POLLERR|POLLNVAL))){close(fds[i].fd);fds[i].fd=-1;}
         }
-        if(active&&mono()>=next){collect(frame,interval);for(int i=1;i<=MAX_CLIENTS;i++)send_frame(&fds[i].fd,frame);next=mono()+interval/1000.0;was_active=1;}
+        if(active&&mono()>=next){collect(frame,interval);for(int i=CLIENT0;i<CLIENT0+MAX_CLIENTS;i++)send_frame(&fds[i].fd,frame);next=mono()+interval/1000.0;was_active=1;}
     }
-    for(int i=0;i<=MAX_CLIENTS;i++)if(fds[i].fd>=0)close(fds[i].fd);
+    for(int i=0;i<MAX_LISTENERS+MAX_CLIENTS;i++)if(fds[i].fd>=0)close(fds[i].fd);
     free(previous.procs);free(current.procs);return 0;
 }

@@ -1,8 +1,10 @@
 # Remote Stats
 
-A native macOS menu bar monitor for Linux over SSH, inspired by [Stats](https://github.com/exelban/stats).
+A native macOS menu bar monitor and Windows tray app for Linux (including WSL),
+inspired by [Stats](https://github.com/exelban/stats).
 
 <img src="docs/screenshot.png" alt="Remote Stats CPU panel with load, history, P/E core bars, and top processes" width="378">
+<img src="docs/screenshot-windows.png" alt="Remote Stats Windows client CPU panel connected to a WSL host" width="291">
 
 - CPU and RAM panels with history, load averages, and top-five processes.
 - One row of CPU bars: purple P-core threads, teal E-cores on supported Intel hybrid CPUs.
@@ -37,11 +39,39 @@ System Settings → Menu Bar if the labels are hidden.
 Set `REMOTE_STATS_PORT` and `REMOTE_STATS_INTERVAL_MS` when installing the server
 to override the defaults (47391 and 2000 ms). Match the port in the Mac settings.
 
+**WSL** uses the same installer; the collector detects WSL itself (skips the mirrored
+`loopback0` NIC, names WSL's `/init` helpers). Process names show the systemd service
+or full executable name instead of truncated `comm`, e.g. `api-gateway`,
+`some-tool`, `worker-engine`; other users' processes are tagged `@user`.
+
+**Windows client (direct over Tailscale).** Also listen on the Linux host's Tailscale
+address, then point the Windows app at it:
+
+```sh
+REMOTE_STATS_BIND="$(tailscale ip -4)" ./scripts/install-server.sh
+```
+
+This exposes CPU/memory stats and top process names to your tailnet; restrict it with
+Tailscale ACLs if needed. Loopback stays bound for SSH clients.
+
+Build the app on Windows with the .NET 10 SDK (x64 or ARM64; CI builds both):
+
+```powershell
+dotnet publish windows/RemoteStats/RemoteStats.csproj -c Release -r win-arm64 -p:Platform=ARM64 -o out/win-arm64
+```
+
+Copy the output folder anywhere and run `RemoteStats.exe` (self-contained, no
+installer). Enter the collector's Tailscale IP or MagicDNS name in settings. Closing
+the window keeps it in the notification area, where the icon shows CPU and RAM bars;
+"Start with Windows" adds a per-user Run entry. Settings live in
+`%LOCALAPPDATA%\RemoteStats`; crashes are logged to `crash.log` there.
+
 ## Develop
 
 ```sh
 make server test                 # Linux
 make macos                      # Mac, native architecture
+dotnet test windows/RemoteStats.Tests   # Windows client decoder, any OS
 ./scripts/test-macos.sh          # Mac protocol tests
 ```
 

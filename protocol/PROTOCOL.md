@@ -6,7 +6,9 @@ on the wire. All integers are **unsigned little-endian**, encoded byte-by-byte;
 this is not a dumped C struct. A connection is a byte stream: consumers must buffer
 partial reads, split coalesced frames, validate header/version/size, and reconnect
 on malformed data. SSH supplies encryption, host verification, authentication,
-and integrity. The collector only binds IPv4 loopback, port 47391.
+and integrity. The collector binds IPv4 loopback, port 47391, plus any `--bind`
+addresses (e.g. a Tailscale IP for direct clients, which then rely on Tailscale for
+encryption and access control).
 
 ## Header (384 bytes)
 
@@ -50,8 +52,15 @@ Each 64-byte slot contains:
 | 16 | u64 | Process start time in boot ticks, protects against PID reuse |
 | 24 | char[40] | NUL-padded process comm, max 39 bytes |
 
-Process names come from `/proc/PID/stat`, not full command lines (which can expose
-secrets). A process absent from the previous sample has CPU=0 until its next sample.
+Process names start from `comm` in `/proc/PID/stat`, never full command lines (which
+can expose secrets). Only the ten published processes are then renamed, cached by
+PID + start time: the innermost systemd `*.service` from `/proc/PID/cgroup` wins
+(e.g. `api-gateway` instead of `node-MainThread`); otherwise, when `comm` is
+truncated (15 bytes), versioned, or a `-MainThread` alias, the executable basename
+is used (a version-named binary shows its directory, e.g. `some-tool`). If the exe
+link is unreadable (sandboxed service), argv[0] up to its first space is used. On
+WSL, `/init` personas show as `wsl:plan9`, `wsl:Relay`, … Other human users'
+processes get an `@user` suffix. `--plain-names` restores raw `comm`. A process absent from the previous sample has CPU=0 until its next sample.
 The first frame after an idle period is a warmup sample (flag 0).
 
 ## Metrics and bounds
