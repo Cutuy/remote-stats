@@ -149,7 +149,11 @@ class CollectorTests(unittest.TestCase):
                         for i in range(5):
                             o=384+i*64
                             if u32(b,o)==busy.pid: names.add(b[o+24:o+64].split(b'\0')[0].decode())
-                    self.assertIn('remote-stats-long-spinner',names)
+                    # Under a systemd service (e.g. a CI runner agent), the service name wins by design.
+                    units=[c for line in Path('/proc/self/cgroup').read_text().splitlines() if line.startswith('0::')
+                           for c in line[3:].split('/') if c.endswith('.service') and not c.startswith('user@')]
+                    expected=units[-1][:-len('.service')] if units else 'remote-stats-long-spinner'
+                    self.assertIn(expected,names)
             finally:
                 busy.terminate();busy.wait(timeout=3)
         finally:
