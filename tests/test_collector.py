@@ -132,8 +132,51 @@ class CollectorTests(unittest.TestCase):
         before=ticks();time.sleep(1.2)
         self.assertLessEqual(ticks()-before,1)
 
+    def test_truncated_comm_uses_executable_name(self):
+        # comm keeps 15 bytes; the published name should be the full executable basename.
+        import shutil, tempfile
+        tmp=tempfile.mkdtemp()
+        try:
+            src=Path(tmp)/'spin.c';src.write_text('int main(void){for(volatile unsigned long i=0;;i++);}')
+            exe=Path(tmp)/'remote-stats-long-spinner'
+            subprocess.run(['cc','-O0',str(src),'-o',str(exe)],check=True)
+            busy=subprocess.Popen([str(exe)])
+            try:
+                with self.connect() as s:
+                    names=set()
+                    for _ in range(7):
+                        b=frame(s)
+                        for i in range(5):
+                            o=384+i*64
+                            if u32(b,o)==busy.pid: names.add(b[o+24:o+64].split(b'\0')[0].decode())
+                    # Under a systemd service (e.g. a CI runner agent), the service name wins by design.
+                    units=[c for line in Path('/proc/self/cgroup').read_text().splitlines() if line.startswith('0::')
+                           for c in line[3:].split('/') if c.endswith('.service') and not c.startswith('user@')]
+                    expected=units[-1][:-len('.service')] if units else 'remote-stats-long-spinner'
+                    self.assertIn(expected,names)
+            finally:
+                busy.terminate();busy.wait(timeout=3)
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_extra_bind_address(self):
+        # Two listeners (loopback twice-over via 127.0.0.2) serve the same frames.
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1',0));port=probe.getsockname()[1]
+        server=subprocess.Popen([str(ROOT/'bin/remote-stats-server'),'--port',str(port),'--interval-ms','500','--bind','127.0.0.1','--bind','127.0.0.2'],stderr=subprocess.DEVNULL)
+        try:
+            for host in ('127.0.0.1','127.0.0.2'):
+                for _ in range(100):
+                    try: s=socket.create_connection((host,port),timeout=.2);break
+                    except OSError: time.sleep(.02)
+                else: self.fail(f'no listener on {host}')
+                with s:
+                    s.settimeout(3);self.assertEqual(frame(s)[:4],b'RST1')
+        finally:
+            server.terminate();server.wait(timeout=3)
+
     def test_invalid_arguments_rejected(self):
-        for args in (['--interval-ms','0'], ['--port','99999'], ['--unknown']):
+        for args in (['--interval-ms','0'], ['--port','99999'], ['--unknown'], ['--bind','not-an-ip']):
             p=subprocess.run([str(ROOT/'bin/remote-stats-server'),*args],capture_output=True)
             self.assertEqual(p.returncode,2)
 

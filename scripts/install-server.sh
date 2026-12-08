@@ -14,6 +14,17 @@ port = int(os.environ.get('REMOTE_STATS_PORT', '47391'))
 interval = int(os.environ.get('REMOTE_STATS_INTERVAL_MS', '2000'))
 if not 1 <= port <= 65535 or not 500 <= interval <= 60000:
     raise SystemExit('Invalid port or sample interval (500..60000ms)')
+# Extra listen addresses (e.g. a Tailscale IP for direct Windows clients).
+# Loopback is always kept for SSH-tunnelled clients.
+import ipaddress
+binds = ['127.0.0.1']
+for item in os.environ.get('REMOTE_STATS_BIND', '').replace(',', ' ').split():
+    address = str(ipaddress.IPv4Address(item))
+    if address not in binds:
+        binds.append(address)
+if len(binds) > 4:
+    raise SystemExit('At most four listen addresses')
+bind_args = ' '.join(f'--bind {b}' for b in binds)
 if any(c in binary for c in '\r\n\x00'):
     raise SystemExit('Unsupported control character in installation path')
 # systemd ExecStart quoting and literal-percent escaping; no shell is involved.
@@ -21,10 +32,10 @@ binary = binary.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').rep
 with open(destination, 'w') as f:
     f.write(f'''[Unit]
 Description=Remote Stats lightweight Linux collector
-After=network.target
+After=network-online.target
 
 [Service]
-ExecStart="{binary}" --port {port} --interval-ms {interval}
+ExecStart="{binary}" --port {port} --interval-ms {interval} {bind_args}
 Restart=on-failure
 RestartSec=3
 Nice=10
