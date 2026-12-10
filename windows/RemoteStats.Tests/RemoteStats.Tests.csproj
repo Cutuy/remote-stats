@@ -1,5 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <!-- Cross-platform: the decoder has no WinUI dependency, so this runs on Linux CI too. -->
+  <!-- Cross-platform: the decoder and mailbox have no WinUI dependency, so this runs on Linux CI too. -->
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
@@ -8,6 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../RemoteStats/Protocol.cs" Link="Protocol.cs" />
+    <Compile Include="../RemoteStats/Mailbox.cs" Link="Mailbox.cs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />

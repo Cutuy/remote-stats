@@ -13,11 +13,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
+#include <linux/sockios.h>
 
 /* Explicit little-endian wire encoding: no ABI structs, pointers or padding. */
 enum { FRAME_SIZE=1024, TOP_K=5, MAX_CLIENTS=8, MAX_CORES=64, MAX_LISTENERS=4, NAME_CACHE=32 };
@@ -282,11 +284,25 @@ static void collect(uint8_t *b,uint32_t interval) {
     for(int i=0;i<2*TOP_K;i++){Proc *p=i<TOP_K?cpu[i]:mem[i-TOP_K];if(!p)continue;int o=384+i*64;if(rich_names)display_name(p);put32(b,o,p->pid);put32(b,o+4,p->cpu);put64(b,o+8,p->rss);put64(b,o+16,p->start);memcpy(b+o+24,p->name,40);}
     put64(b,144,(uint64_t)((mono()-began)*1e6));
 }
-static void send_frame(int *fd,const uint8_t *b) {
-    if(*fd<0)return;
-    ssize_t sent=send(*fd,b,FRAME_SIZE,MSG_NOSIGNAL|MSG_DONTWAIT);
-    /* A slow reader must never delay sampling; reconnect on a short write. */
-    if(sent!=FRAME_SIZE){close(*fd);*fd=-1;}
+/* Mailbox per client: at most one frame queued in the kernel; a newer sample replaces an
+   undelivered one instead of queuing behind it. SIOCOUTQ counts bytes not yet acknowledged,
+   so a stalled path (sleep, Tailscale re-route, frozen reader) never builds a backlog of old
+   frames. A client that stays stalled past the limit is dropped and reconnects. */
+static int has_newer[MAX_CLIENTS];        /* the latest frame has not reached this client yet */
+static double waiting_since[MAX_CLIENTS]; /* when it first had to wait; 0 while not waiting */
+static void close_client(int *fd,int slot){if(*fd>=0)close(*fd);*fd=-1;has_newer[slot]=0;waiting_since[slot]=0;}
+static void deliver(int *fd,int slot,const uint8_t *b,double now,double stall_limit) {
+    if(*fd<0||!has_newer[slot])return;
+    int queued=0;
+    if(ioctl(*fd,SIOCOUTQ,&queued)<0){close_client(fd,slot);return;}
+    if(queued>0){
+        if(!waiting_since[slot])waiting_since[slot]=now;
+        else if(now-waiting_since[slot]>stall_limit)close_client(fd,slot);
+        return;
+    }
+    /* An empty queue always fits one frame; a short write means a broken socket. */
+    if(send(*fd,b,FRAME_SIZE,MSG_NOSIGNAL|MSG_DONTWAIT)!=FRAME_SIZE){close_client(fd,slot);return;}
+    has_newer[slot]=0;waiting_since[slot]=0;
 }
 static int detect_wsl(void) {
     char buf[256];
@@ -333,23 +349,34 @@ int main(int argc,char **argv) {
     }
     fprintf(stderr,"remote-stats %ums, %d-byte frames, %s names%s\n",interval,FRAME_SIZE,rich_names?"service/exe":"comm",wsl?", WSL":"");
     double next=0;int was_active=0;
+    /* Undelivered frames are retried every 100 ms; stalled clients go after 3 intervals (min 10 s). */
+    const double stall_limit=fmax(10,3*interval/1000.0);
     while(running){
         int active=0;for(int i=CLIENT0;i<CLIENT0+MAX_CLIENTS;i++)if(fds[i].fd>=0)active++;
         if(!active&&was_active){current.time=0;previous.time=0;was_active=0;next=0;}
         int timeout=active?(int)fmax(0,(next-mono())*1000):-1;
+        int waiting=0;for(int i=0;i<MAX_CLIENTS;i++)if(fds[CLIENT0+i].fd>=0&&has_newer[i])waiting=1;
+        if(waiting&&timeout>100)timeout=100;
         int result=poll(fds,MAX_LISTENERS+MAX_CLIENTS,timeout);if(result<0){if(errno==EINTR)continue;perror("poll");break;}
         for(int l=0;l<nbinds;l++)if(fds[l].revents&POLLIN){
             int fd;while((fd=accept4(fds[l].fd,NULL,NULL,SOCK_CLOEXEC|SOCK_NONBLOCK))>=0){
                 setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,&yes,sizeof yes);int slot=-1;
                 for(int i=CLIENT0;i<CLIENT0+MAX_CLIENTS;i++)if(fds[i].fd<0){slot=i;break;}
-                if(slot>=0){fds[slot].fd=fd;fds[slot].revents=0;if(active&&sequence)send_frame(&fds[slot].fd,frame);active++;}else close(fd);
+                if(slot<0){close(fd);continue;}
+                /* A new client gets the current sample at once if one is being produced. */
+                int c=slot-CLIENT0;fds[slot].fd=fd;fds[slot].revents=0;waiting_since[c]=0;has_newer[c]=active&&sequence;
+                deliver(&fds[slot].fd,c,frame,mono(),stall_limit);active++;
             }
         }
         for(int i=CLIENT0;i<CLIENT0+MAX_CLIENTS;i++)if(fds[i].fd>=0&&fds[i].revents){
             char c;ssize_t n=recv(fds[i].fd,&c,1,MSG_DONTWAIT);
-            if(n==0||(n<0&&errno!=EAGAIN&&errno!=EWOULDBLOCK)||(fds[i].revents&(POLLHUP|POLLERR|POLLNVAL))){close(fds[i].fd);fds[i].fd=-1;}
+            if(n==0||(n<0&&errno!=EAGAIN&&errno!=EWOULDBLOCK)||(fds[i].revents&(POLLHUP|POLLERR|POLLNVAL)))close_client(&fds[i].fd,i-CLIENT0);
         }
-        if(active&&mono()>=next){collect(frame,interval);for(int i=CLIENT0;i<CLIENT0+MAX_CLIENTS;i++)send_frame(&fds[i].fd,frame);next=mono()+interval/1000.0;was_active=1;}
+        if(active&&mono()>=next){
+            collect(frame,interval);double now=mono();
+            for(int i=CLIENT0;i<CLIENT0+MAX_CLIENTS;i++){has_newer[i-CLIENT0]=fds[i].fd>=0;deliver(&fds[i].fd,i-CLIENT0,frame,now,stall_limit);}
+            next=mono()+interval/1000.0;was_active=1;
+        }else if(waiting){double now=mono();for(int i=CLIENT0;i<CLIENT0+MAX_CLIENTS;i++)if(has_newer[i-CLIENT0])deliver(&fds[i].fd,i-CLIENT0,frame,now,stall_limit);}
     }
     for(int i=0;i<MAX_LISTENERS+MAX_CLIENTS;i++)if(fds[i].fd>=0)close(fds[i].fd);
     free(previous.procs);free(current.procs);return 0;

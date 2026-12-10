@@ -66,6 +66,19 @@ the window keeps it in the notification area, where the icon shows CPU and RAM b
 "Start with Windows" adds a per-user Run entry. Settings live in
 `%LOCALAPPDATA%\RemoteStats`; crashes are logged to `crash.log` there.
 
+- **Several collectors:** each instance watches one collector in its own window and
+  tray icon. Use **New instance…** in the tray menu, or run
+  `RemoteStats.exe --instance NAME`; the tray menu also lists the other instances.
+  Each has its own settings (`instances\NAME.json`) and "Start with Windows" entry.
+  Running an instance that is already open brings its window forward.
+- **Fresh data only:** samples reach the window through a latest-wins mailbox, so a
+  busy or hidden window never works through a backlog, and the collector never queues
+  frames on the link (see [PROTOCOL.md](protocol/PROTOCOL.md)). If no new sample has
+  arrived for 2.5 intervals, or one arrived late, the status line says how old the
+  data is, the panels dim and the tray bars turn grey.
+- Light/dark mode follows Windows and cross-fades instead of snapping (instant when
+  Windows animations are off).
+
 ## Develop
 
 ```sh

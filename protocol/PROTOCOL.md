@@ -77,8 +77,13 @@ The first frame after an idle period is a warmup sample (flag 0).
 - Root capacity is refreshed at most once per 30 seconds; no recursive directory scans.
 - At most eight clients. Shared samples, O(processes × log(processes)) CPU bookkeeping,
   O(processes × K) top selection, reusable process buffers. No threads/subprocesses in
-  the collector, no sampling with no clients. Slow readers are disconnected rather
-  than blocking sampling; clients reconnect automatically.
+  the collector, no sampling with no clients. Sampling never waits for a client.
+- Delivery is latest-wins per client (a mailbox, not a queue). A frame is sent only
+  when the client's previous frame has been acknowledged (`SIOCOUTQ` is 0); otherwise
+  the newest sample replaces the undelivered one and is retried every 100 ms. A stalled
+  path (sleep, VPN re-route, frozen reader) therefore never builds a backlog of old
+  frames: when it recovers, the next frame is current. A client that cannot take a
+  frame for 3 intervals (at least 10 s) is disconnected and reconnects by itself.
 - 1024 bytes / 2 sec = 512 bytes/sec application payload per client. SSH adds overhead.
   No claim is made that a custom wire format alone improves overall CPU materially;
   `/proc` traversal and refresh frequency dominate. This deliberately chooses a

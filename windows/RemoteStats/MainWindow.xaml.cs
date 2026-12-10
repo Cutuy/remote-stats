@@ -1,12 +1,18 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Microsoft.UI;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
+using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Shapes;
 using Windows.Foundation;
 using Windows.Graphics;
 using Windows.UI;
+using Windows.UI.ViewManagement;
 
 namespace RemoteStats;
 
@@ -17,25 +23,29 @@ public sealed partial class MainWindow : Window
         Purple = Color.FromArgb(255, 0x8B, 0x5C, 0xF6), Teal = Color.FromArgb(255, 0x14, 0xB8, 0xA6),
         Red = Color.FromArgb(255, 0xEF, 0x44, 0x44), Orange = Color.FromArgb(255, 0xF5, 0x9E, 0x0B), Gray = Color.FromArgb(255, 0x8A, 0x8A, 0x8A);
 
-    private readonly Settings settings = Settings.Load();
+    private readonly Settings settings;
     private readonly StatsClient client = new();
     private readonly TrayIcon tray;
     private readonly IntPtr hwnd;
-    private readonly Queue<double> cpuHistory = new(), ramHistory = new();
+    private readonly UISettings ui = new();
+    private readonly DispatcherQueueTimer freshness;
     private readonly Dictionary<string, TextBlock> details = [];
     private readonly List<Rectangle> coreFills = [];
-    private Snapshot? snapshot;
-    private bool connected, quitting;
-    private int epoch;
+    private Reading reading = new(null, [], [], "", false, default, TimeSpan.Zero, 0);
+    private string shownStatus = "";
+    private bool quitting, themeBusy;
 
-    public MainWindow(bool startInTray)
+    public MainWindow(Settings settings, bool startInTray)
     {
+        this.settings = settings;
         InitializeComponent();
+        Root.RequestedTheme = SystemTheme();
         // Selected in code: IsSelected on SelectorBarItem in XAML failed to parse at startup.
         Tabs.SelectedItem = Tabs.Items[0];
         hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleBar);
+        AppWindow.Title = TitleText.Text = settings.IsDefault && settings.Host.Length == 0 ? "Remote Stats" : $"Remote Stats · {Label(settings)}";
 
         var appIcon = TrayIcon.CreateAppIcon();
         AppWindow.SetIcon(Win32Interop.GetIconIdFromIcon(appIcon));
@@ -50,84 +60,101 @@ public sealed partial class MainWindow : Window
             ("Page cache", Teal), ("Buffers", Purple), ("Swap used / total", Orange), ("Root filesystem free / total", null)]);
         CpuRing.Foreground = new SolidColorBrush(Blue);
 
-        tray = new TrayIcon(hwnd);
+        tray = new TrayIcon(hwnd) { MenuItems = TrayMenu };
         tray.Activated += ShowFromTray;
-        tray.QuitRequested += Quit;
-        client.Received += frame => Dispatch(() => OnFrame(frame));
-        client.StatusChanged += message => Dispatch(() => OnStatus(message));
+        // Both report the same change on most systems; applying the theme is idempotent.
+        tray.ColorSetChanged += () => _ = FollowSystemThemeAsync();
+        ui.ColorValuesChanged += (_, _) => DispatcherQueue.TryEnqueue(() => _ = FollowSystemThemeAsync());
+
+        // At most one queued UI callback at a time; it always picks up the newest sample.
+        client.Mailbox.Wake += () => DispatcherQueue.TryEnqueue(Pump);
+        // Ages the status line and tray icon between samples, so a stall shows within a second.
+        freshness = DispatcherQueue.CreateTimer();
+        freshness.Interval = TimeSpan.FromSeconds(1);
+        freshness.Tick += (_, _) => RenderStatus();
+        freshness.Start();
 
         Connect();
-        if (startInTray) AppWindow.Hide(); else Activate();
+        if (startInTray) AppWindow.Hide();
+        else
+        {
+            Activate();
+            if (!Settings.IsValidHost(settings.Host)) Root.Loaded += OpenSettingsOnce; // a new instance
+        }
     }
+
+    private static string Label(Settings s) =>
+        s.Host.Length == 0 ? s.Instance : s.IsDefault ? s.Host : $"{s.Instance} · {s.Host}";
 
     private double GetDpiScale() => GetDpiForWindow(hwnd) is var dpi and > 0 ? dpi / 96.0 : 1;
 
-    // Events from the network thread carry the epoch they were started under; stale ones are dropped.
-    private void Dispatch(Action action)
-    {
-        int current = epoch;
-        DispatcherQueue.TryEnqueue(() => { if (current == epoch) action(); });
-    }
-
     private void Connect()
     {
-        epoch++;
-        snapshot = null; connected = false;
-        cpuHistory.Clear(); ramHistory.Clear();
-        if (!Settings.IsValidHost(settings.Host))
-        {
-            client.Stop();
-            Render("Set the collector address in settings");
-            return;
-        }
-        client.Start(settings.Host, settings.Port);
-        Render("Connecting…");
+        if (Settings.IsValidHost(settings.Host)) client.Start(settings.Host, settings.Port);
+        else client.Stop("Set the collector address in settings");
     }
 
-    private void OnFrame(Snapshot frame)
+    private void Pump()
     {
-        if (snapshot is { } old && frame.Sequence <= old.Sequence) { cpuHistory.Clear(); ramHistory.Clear(); } // collector restarted
-        snapshot = frame; connected = true;
-        if (frame.Ready)
-        {
-            Push(cpuHistory, frame.Cpu);
-            Push(ramHistory, frame.MemoryPercent);
-        }
-        Render(frame.Ready ? $"Live · every {frame.Interval:0.#} s" : "Warming up…");
+        if (client.Mailbox.Take() is not { } next) return;
+        reading = next;
+        Render();
     }
 
-    private void OnStatus(string message)
+    private void Render()
     {
-        if (message == "Connecting…" && snapshot is not null && connected) return;
-        connected = false;
-        Render(message);
+        RenderStatus(force: true);
+        if (AppWindow.IsVisible) RenderData(); // hidden: only the tray icon is kept current
     }
 
-    private static void Push(Queue<double> history, double value)
+    /// Status line, offline/stale bar, dimming and tray icon; cheap enough to run every second.
+    private void RenderStatus(bool force = false)
     {
-        history.Enqueue(value);
-        while (history.Count > HistoryLength) history.Dequeue();
+        var r = reading;
+        var s = r.Latest;
+        var now = DateTimeOffset.UtcNow;
+        bool stale = r.IsStale(now), fresh = r.Connected && s is not null && !stale;
+        string age = s is null ? "" : FormatAge(r.Age(now));
+        string status = s is null ? r.Status
+            : !r.Connected ? "Offline · showing last sample"
+            : stale ? $"Stale · last sample {age} old"
+            : s.Ready ? $"Live · every {s.Interval:0.#} s" : "Warming up…";
+        if (!force && status == shownStatus) return;
+        shownStatus = status;
+
+        if (s is null || !r.Connected) tray.Update(-1, -1, false, $"{TrayTitle(s)}\nOffline");
+        else tray.Update(s.Ready ? s.Cpu : 0, s.MemoryPercent, stale,
+            $"{TrayTitle(s)}\n{(stale ? $"Stale · {age} old" : $"CPU {Format.Percent(s.Cpu)} · RAM {Format.Percent(s.MemoryPercent)} ({Format.Bytes(s.MemoryUsed)})")}");
+        if (!AppWindow.IsVisible) return;
+
+        StatusText.Text = status;
+        StatusDot.Fill = new SolidColorBrush(fresh ? Green : Orange);
+        OfflineBar.IsOpen = !fresh;
+        OfflineBar.Title = stale ? "No fresh data" : "Not connected";
+        OfflineBar.Message = stale ? $"The last sample arrived {age} ago. Values below are dimmed until a new one comes in." : r.Status;
+        CpuPanel.Opacity = RamPanel.Opacity = s is null || fresh ? 1 : 0.45;
     }
 
-    private void Render(string status)
-    {
-        var s = snapshot;
-        UpdateTray(s);
-        if (!AppWindow.IsVisible) return; // hidden: only the tray icon is kept current
+    private string TrayTitle(Snapshot? s) =>
+        $"Remote Stats · {(s?.Hostname is { Length: > 0 } h ? (settings.IsDefault ? h : $"{settings.Instance} · {h}") : settings.Host.Length > 0 ? Label(settings) : "not configured")}";
 
+    private static string FormatAge(TimeSpan t) =>
+        t.TotalSeconds < 90 ? $"{Math.Max(0, (int)t.TotalSeconds)} s" : t.TotalMinutes < 90 ? $"{(int)t.TotalMinutes} min" : $"{(int)t.TotalHours} h";
+
+    private void RenderData()
+    {
+        var r = reading;
+        var s = r.Latest;
         HostText.Text = s?.Hostname is { Length: > 0 } name ? name : (settings.Host.Length > 0 ? $"{settings.Host}:{settings.Port}" : "Remote Stats");
-        StatusText.Text = connected ? status : (s is null ? status : "Offline · showing last sample");
-        StatusDot.Fill = new SolidColorBrush(connected ? Green : Orange);
-        OfflineBar.IsOpen = !connected;
-        OfflineBar.Message = status;
-        Footer.Text = s is null ? $"Direct TCP · port {settings.Port}" : $"{s.CollectMicros} µs/sample · 1 KiB/frame · {settings.Host}:{settings.Port}";
+        Footer.Text = s is null ? $"Direct TCP · port {settings.Port}"
+            : $"{s.CollectMicros} µs/sample · 1 KiB/frame · {settings.Host}:{settings.Port}" + (r.Coalesced > 0 ? $" · {r.Coalesced} superseded samples skipped" : "");
         if (s is null)
         {
             foreach (var block in details.Values) block.Text = "—";
             CpuRingText.Text = LoadRingText.Text = RamRingText.Text = SwapRingText.Text = "—";
             CpuRing.Value = LoadRing.Value = RamRing.Value = SwapRing.Value = 0;
             CpuProcesses.Children.Clear(); RamProcesses.Children.Clear();
-            DrawHistory(CpuHistory, cpuHistory, Blue); DrawHistory(RamHistory, ramHistory, Green);
+            DrawHistory(CpuHistory, r.CpuHistory, Blue); DrawHistory(RamHistory, r.RamHistory, Green);
             return;
         }
 
@@ -160,16 +187,10 @@ public sealed partial class MainWindow : Window
         SetDetail("Root filesystem free / total", $"{Format.Bytes(s.FsAvailable)} / {Format.Bytes(s.FsTotal)}");
 
         DrawCores(s);
-        DrawHistory(CpuHistory, cpuHistory, Blue);
-        DrawHistory(RamHistory, ramHistory, Green);
+        DrawHistory(CpuHistory, r.CpuHistory, Blue);
+        DrawHistory(RamHistory, r.RamHistory, Green);
         FillProcesses(CpuProcesses, s.TopCpu);
         FillProcesses(RamProcesses, s.TopMemory);
-    }
-
-    private void UpdateTray(Snapshot? s)
-    {
-        if (s is null || !connected) { tray.Update(-1, -1, $"Remote Stats · {(settings.Host.Length > 0 ? settings.Host : "not configured")}\nOffline"); return; }
-        tray.Update(s.Ready ? s.Cpu : 0, s.MemoryPercent, $"Remote Stats · {s.Hostname}\nCPU {Format.Percent(s.Cpu)} · RAM {Format.Percent(s.MemoryPercent)} ({Format.Bytes(s.MemoryUsed)})");
     }
 
     private void BuildDetails(StackPanel panel, (string Label, Color? Color)[] rows)
@@ -182,8 +203,7 @@ public sealed partial class MainWindow : Window
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             var dot = new Ellipse { Width = 7, Height = 7, VerticalAlignment = VerticalAlignment.Center,
                 Fill = color is { } c ? new SolidColorBrush(c) : new SolidColorBrush(Colors.Transparent) };
-            var name = new TextBlock { Text = label, Style = (Style)Application.Current.Resources["CaptionTextBlockStyle"],
-                Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"] };
+            var name = new TextBlock { Text = label, Style = (Style)Application.Current.Resources["DetailName"] };
             var value = new TextBlock { Text = "—", Style = (Style)Application.Current.Resources["CaptionTextBlockStyle"],
                 HorizontalAlignment = HorizontalAlignment.Right };
             Grid.SetColumn(name, 1); Grid.SetColumn(value, 2);
@@ -209,7 +229,7 @@ public sealed partial class MainWindow : Window
             for (int i = 0; i < count; i++)
             {
                 CoreBars.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                var track = new Grid { CornerRadius = new CornerRadius(2), Background = (Brush)Application.Current.Resources["ControlFillColorSecondaryBrush"] };
+                var track = new Grid { Style = (Style)Application.Current.Resources["CoreTrack"] };
                 var fill = new Rectangle { VerticalAlignment = VerticalAlignment.Bottom, Height = 0 };
                 track.Children.Add(fill);
                 Grid.SetColumn(track, i);
@@ -228,16 +248,15 @@ public sealed partial class MainWindow : Window
             : $"{count} logical CPUs";
     }
 
-    private static void DrawHistory(Canvas canvas, Queue<double> values, Color color)
+    private static void DrawHistory(Canvas canvas, double[] values, Color color)
     {
         canvas.Children.Clear();
         double w = canvas.ActualWidth, h = canvas.Height;
         if (w <= 0) return;
-        var baseline = new Line { X1 = 0, X2 = w, Y1 = h - 0.5, Y2 = h - 0.5, StrokeThickness = 1,
-            Stroke = (Brush)Application.Current.Resources["DividerStrokeColorDefaultBrush"] };
+        var baseline = new Line { X1 = 0, X2 = w, Y1 = h - 0.5, Y2 = h - 0.5, Style = (Style)Application.Current.Resources["Baseline"] };
         canvas.Children.Add(baseline);
-        if (values.Count < 2) return;
-        double step = w / (HistoryLength - 1), x = w - step * (values.Count - 1);
+        if (values.Length < 2) return;
+        double step = w / (HistoryLength - 1), x = w - step * (values.Length - 1);
         var line = new Polyline { Stroke = new SolidColorBrush(color), StrokeThickness = 1.5, StrokeLineJoin = PenLineJoin.Round };
         var area = new Polygon { Fill = new SolidColorBrush(Color.FromArgb(48, color.R, color.G, color.B)) };
         area.Points.Add(new Point(x, h));
@@ -260,16 +279,15 @@ public sealed partial class MainWindow : Window
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(52) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(72) });
         var caption = (Style)Application.Current.Resources["CaptionTextBlockStyle"];
-        var tertiary = (Brush)Application.Current.Resources["TextFillColorTertiaryBrush"];
+        var tertiary = (Style)Application.Current.Resources["TertiaryCaption"];
         for (int r = 0; r < processes.Length; r++)
         {
             var p = processes[r];
             grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            TextBlock Cell(string text, int column, bool right = false, Brush? brush = null)
+            TextBlock Cell(string text, int column, bool right = false, Style? style = null)
             {
-                var t = new TextBlock { Text = text, Style = caption, TextTrimming = TextTrimming.CharacterEllipsis,
+                var t = new TextBlock { Text = text, Style = style ?? caption, TextTrimming = TextTrimming.CharacterEllipsis,
                     HorizontalAlignment = right ? HorizontalAlignment.Right : HorizontalAlignment.Left };
-                if (brush is not null) t.Foreground = brush;
                 Grid.SetRow(t, r); Grid.SetColumn(t, column); grid.Children.Add(t);
                 return t;
             }
@@ -282,8 +300,8 @@ public sealed partial class MainWindow : Window
 
     private void OnHistorySize(object sender, SizeChangedEventArgs e)
     {
-        if (ReferenceEquals(sender, CpuHistory)) DrawHistory(CpuHistory, cpuHistory, Blue);
-        else DrawHistory(RamHistory, ramHistory, Green);
+        if (ReferenceEquals(sender, CpuHistory)) DrawHistory(CpuHistory, reading.CpuHistory, Blue);
+        else DrawHistory(RamHistory, reading.RamHistory, Green);
     }
 
     private void OnTabChanged(SelectorBar sender, SelectorBarSelectionChangedEventArgs args)
@@ -295,21 +313,37 @@ public sealed partial class MainWindow : Window
 
     private void OnReconnect(object sender, RoutedEventArgs e) => Connect();
 
-    private async void OnSettings(object sender, RoutedEventArgs e)
+    private void OnSettings(object sender, RoutedEventArgs e) => _ = ShowSettingsAsync();
+
+    private void OpenSettingsOnce(object sender, RoutedEventArgs e)
+    {
+        Root.Loaded -= OpenSettingsOnce;
+        _ = ShowSettingsAsync();
+    }
+
+    private async Task ShowSettingsAsync()
     {
         var host = new TextBox { Header = "Collector address", PlaceholderText = "Tailscale IP or MagicDNS name", Text = settings.Host };
         var port = new NumberBox { Header = "Port", Minimum = 1, Maximum = 65535, Value = settings.Port, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Hidden };
-        var startup = new ToggleSwitch { Header = "Start with Windows (in the tray)", IsOn = Settings.StartWithWindows };
+        var startup = new ToggleSwitch { Header = "Start with Windows (in the tray)", IsOn = settings.StartWithWindows };
         var toTray = new ToggleSwitch { Header = "Closing the window keeps it in the tray", IsOn = settings.CloseToTray };
         var error = new TextBlock { Foreground = new SolidColorBrush(Red), Visibility = Visibility.Collapsed, TextWrapping = TextWrapping.Wrap };
+        var caption = (Style)Application.Current.Resources["CaptionTextBlockStyle"];
         var panel = new StackPanel { Spacing = 12, MinWidth = 300 };
-        panel.Children.Add(new TextBlock { TextWrapping = TextWrapping.Wrap, Style = (Style)Application.Current.Resources["CaptionTextBlockStyle"],
+        panel.Children.Add(new TextBlock { TextWrapping = TextWrapping.Wrap, Style = caption,
             Text = "Connects straight to the collector over TCP. Use an address only reachable on your tailnet; Tailscale provides the encryption." });
+        panel.Children.Add(new TextBlock { TextWrapping = TextWrapping.Wrap, Style = (Style)Application.Current.Resources["TertiaryCaption"],
+            Text = settings.IsDefault
+                ? "Default instance. Watch another collector with “New instance…” in the tray menu."
+                : $"Instance “{settings.Instance}”. Each instance watches one collector in its own window and tray icon." });
         foreach (var c in new UIElement[] { host, port, startup, toTray, error }) panel.Children.Add(c);
         var dialog = new ContentDialog
         {
             XamlRoot = Content.XamlRoot, Title = "Connection", Content = panel,
+            // Dialogs live in a popup outside Root and would otherwise use the app theme.
+            RequestedTheme = Root.RequestedTheme,
             PrimaryButtonText = "Save & reconnect", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary,
+            SecondaryButtonText = settings.IsDefault ? "" : "Remove instance",
         };
         dialog.PrimaryButtonClick += (_, args) =>
         {
@@ -321,13 +355,95 @@ public sealed partial class MainWindow : Window
                 args.Cancel = true;
             }
         };
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        var result = await dialog.ShowAsync();
+        if (result == ContentDialogResult.Secondary)
+        {
+            settings.Forget();
+            Quit();
+            return;
+        }
+        if (result != ContentDialogResult.Primary) return;
         settings.Host = host.Text.Trim();
         settings.Port = (int)port.Value;
         settings.CloseToTray = toTray.IsOn;
         settings.Save();
-        try { Settings.StartWithWindows = startup.IsOn; } catch (UnauthorizedAccessException) { }
+        try { settings.StartWithWindows = startup.IsOn; } catch (UnauthorizedAccessException) { }
+        AppWindow.Title = TitleText.Text = $"Remote Stats · {Label(settings)}";
         Connect();
+    }
+
+    private IReadOnlyList<(string Text, Action? Run)> TrayMenu()
+    {
+        var items = new List<(string, Action?)> { ("Show Remote Stats" + (settings.IsDefault ? "" : $" · {settings.Instance}"), ShowFromTray), ("", null) };
+        foreach (var name in Settings.KnownInstances().Where(n => n != settings.Instance))
+        {
+            var other = Settings.Load(name);
+            items.Add(($"Open {Label(other)}", () => Launch(other.LaunchArguments(tray: false))));
+        }
+        items.Add(("New instance…", () => Launch($"--instance {Settings.NextInstanceName()}")));
+        items.Add(("", null));
+        items.Add(("Quit", Quit));
+        return items;
+    }
+
+    // A running instance shows its window instead (see App.OnLaunched).
+    private static void Launch(string arguments)
+    {
+        try { Process.Start(new ProcessStartInfo(Environment.ProcessPath!, arguments) { UseShellExecute = false }); }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException) { App.LogCrash(e); }
+    }
+
+    // ---- Light/dark: cross-fade instead of snapping ----
+
+    private ElementTheme SystemTheme()
+    {
+        var bg = ui.GetColorValue(UIColorType.Background);
+        return bg.R + bg.G + bg.B < 384 ? ElementTheme.Dark : ElementTheme.Light;
+    }
+
+    /// Root pins the theme, so nothing in the window changes until a snapshot of the old
+    /// look is laid on top; the theme then switches underneath and the snapshot fades out.
+    /// Mica follows Root's theme and transitions by itself.
+    private async Task FollowSystemThemeAsync()
+    {
+        if (themeBusy) return; // re-checked when the running transition ends
+        themeBusy = true;
+        try
+        {
+            ElementTheme target;
+            while ((target = SystemTheme()) != Root.RequestedTheme)
+            {
+                if (!AppWindow.IsVisible || !ui.AnimationsEnabled || Root.ActualWidth <= 0)
+                {
+                    Root.RequestedTheme = target;
+                    break;
+                }
+                var picture = new RenderTargetBitmap();
+                try { await picture.RenderAsync(Root); }
+                catch (Exception e) when (e is ArgumentException or COMException) { Root.RequestedTheme = target; break; }
+                ThemeSnapshot.Source = picture;
+                ThemeSnapshot.Opacity = 1;
+                ThemeSnapshot.Visibility = Visibility.Visible;
+                Root.RequestedTheme = target;
+                await FadeOutAsync(ThemeSnapshot, TimeSpan.FromMilliseconds(450));
+                ThemeSnapshot.Visibility = Visibility.Collapsed;
+                ThemeSnapshot.Source = null;
+            }
+        }
+        finally { themeBusy = false; }
+    }
+
+    private static Task FadeOutAsync(UIElement target, TimeSpan duration)
+    {
+        var done = new TaskCompletionSource();
+        var fade = new DoubleAnimation { From = 1, To = 0, Duration = duration, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseInOut } };
+        Storyboard.SetTarget(fade, target);
+        Storyboard.SetTargetProperty(fade, "Opacity");
+        var story = new Storyboard();
+        story.Children.Add(fade);
+        story.Completed += (_, _) => done.TrySetResult();
+        story.Begin();
+        return done.Task;
     }
 
     public void ShowFromTray()
@@ -335,7 +451,8 @@ public sealed partial class MainWindow : Window
         AppWindow.Show();
         Activate();
         TrayIcon.SetForegroundWindow(hwnd);
-        Render(connected ? StatusText.Text : OfflineBar.Message ?? "");
+        if (SystemTheme() != Root.RequestedTheme) Root.RequestedTheme = SystemTheme(); // changed while hidden
+        Render();
     }
 
     private void OnClosing(AppWindow sender, AppWindowClosingEventArgs args)
@@ -354,7 +471,7 @@ public sealed partial class MainWindow : Window
 
     private void Shutdown()
     {
-        epoch++;
+        freshness.Stop();
         client.Dispose();
         tray.Dispose();
     }

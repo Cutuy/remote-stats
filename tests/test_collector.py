@@ -123,6 +123,26 @@ class CollectorTests(unittest.TestCase):
         with self.connect() as s:
             self.assertEqual(len(frame(s)),SIZE)
 
+    def slow_reader(self):
+        # Tiny receive window: frames the client has not read stay unacknowledged on the server.
+        s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,1024)
+        s.settimeout(3);s.connect(('127.0.0.1',self.port))
+        return s
+
+    def test_paused_reader_gets_latest_not_backlog(self):
+        with self.slow_reader() as s:
+            frame(s);time.sleep(3)  # six intervals without reading
+            stale=0
+            while time.time()*1000-u64(frame(s),16)>400: stale+=1
+            # Only what already sat in the client's own receive buffer; the old collector queued all six.
+            self.assertLessEqual(stale,2)
+
+    def test_stalled_reader_is_dropped(self):
+        with self.slow_reader() as s:
+            frame(s);time.sleep(12)  # stall limit is 10 s at a 500 ms interval
+            with self.assertRaises((EOFError,ConnectionResetError)):
+                for _ in range(20): frame(s)
+
     def test_no_clients_no_sampling(self):
         time.sleep(.7)  # Let the final client disconnect be observed.
         stat=Path(f'/proc/{self.server.pid}/stat')

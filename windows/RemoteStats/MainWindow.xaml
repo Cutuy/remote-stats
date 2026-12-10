@@ -6,7 +6,9 @@
     <Window.SystemBackdrop>
         <MicaBackdrop />
     </Window.SystemBackdrop>
-    <Grid>
+    <!-- The window follows the system theme through Root.RequestedTheme, set in code, so a
+         theme change can be cross-faded from a snapshot instead of snapping. -->
+    <Grid x:Name="Root">
         <Grid.RowDefinitions>
             <RowDefinition Height="40" />
             <RowDefinition Height="*" />
@@ -15,7 +17,7 @@
         <Grid x:Name="TitleBar" Padding="16,0,0,0">
             <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                 <Image x:Name="TitleIcon" Width="16" Height="16" />
-                <TextBlock Text="Remote Stats" Style="{StaticResource CaptionTextBlockStyle}" />
+                <TextBlock x:Name="TitleText" Text="Remote Stats" Style="{StaticResource CaptionTextBlockStyle}" />
             </StackPanel>
         </Grid>
 
@@ -52,6 +54,7 @@
 
                 <!-- CPU -->
                 <StackPanel x:Name="CpuPanel" Spacing="12">
+                    <StackPanel.OpacityTransition><ScalarTransition /></StackPanel.OpacityTransition>
                     <Border Style="{StaticResource Card}">
                         <Grid ColumnSpacing="12">
                             <Grid.ColumnDefinitions>
@@ -98,6 +101,7 @@
 
                 <!-- Memory -->
                 <StackPanel x:Name="RamPanel" Spacing="12" Visibility="Collapsed">
+                    <StackPanel.OpacityTransition><ScalarTransition /></StackPanel.OpacityTransition>
                     <Border Style="{StaticResource Card}">
                         <Grid ColumnSpacing="12">
                             <Grid.ColumnDefinitions>
@@ -145,5 +149,8 @@
                 <TextBlock x:Name="Footer" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
             </StackPanel>
         </ScrollViewer>
+
+        <!-- Old-theme picture of the window, faded out over the new theme. -->
+        <Image x:Name="ThemeSnapshot" Grid.RowSpan="2" Stretch="Fill" IsHitTestVisible="False" Visibility="Collapsed" />
     </Grid>
 </Window>

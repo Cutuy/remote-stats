@@ -10,7 +10,7 @@ public sealed partial class TrayIcon : IDisposable
 {
     private const int WM_APP_TRAY = 0x8000 + 1, WM_LBUTTONUP = 0x0202, WM_RBUTTONUP = 0x0205, WM_CONTEXTMENU = 0x007B;
     private const uint NIM_ADD = 0, NIM_MODIFY = 1, NIM_DELETE = 2, NIF_MESSAGE = 1, NIF_ICON = 2, NIF_TIP = 4;
-    private const int MenuShow = 1, MenuQuit = 2;
+    private const int MenuFirst = 1;
 
     private readonly IntPtr hwnd;
     private readonly SubclassProc subclass;
@@ -20,7 +20,12 @@ public sealed partial class TrayIcon : IDisposable
     private bool added;
 
     public event Action? Activated;
-    public event Action? QuitRequested;
+
+    /// WM_SETTINGCHANGE "ImmersiveColorSet": the light/dark app mode may have changed.
+    public event Action? ColorSetChanged;
+
+    /// Context menu entries, built when the menu opens; a null action is a separator.
+    public Func<IReadOnlyList<(string Text, Action? Run)>>? MenuItems { get; set; }
 
     public TrayIcon(IntPtr hwnd)
     {
@@ -28,13 +33,14 @@ public sealed partial class TrayIcon : IDisposable
         subclass = WndProc; // keep the delegate alive for the window's lifetime
         SetWindowSubclass(hwnd, subclass, 1, IntPtr.Zero);
         taskbarCreated = RegisterWindowMessageW("TaskbarCreated");
-        icon = Draw(-1, -1, GetIconSize());
+        icon = Draw(-1, -1, GetIconSize(), dim: false);
         Notify(NIM_ADD);
     }
 
-    public void Update(double cpu, double ram, string tooltip)
+    /// Negative values draw empty tracks (offline); dim draws grey bars (stale data).
+    public void Update(double cpu, double ram, bool dim, string tooltip)
     {
-        var next = Draw(cpu, ram, GetIconSize());
+        var next = Draw(cpu, ram, GetIconSize(), dim);
         var old = icon;
         icon = next;
         tip = tooltip.Length > 127 ? tooltip[..127] : tooltip;
@@ -43,7 +49,7 @@ public sealed partial class TrayIcon : IDisposable
     }
 
     /// A 32x32 rendering for the window/taskbar icon.
-    public static IntPtr CreateAppIcon() => Draw(62, 38, 32);
+    public static IntPtr CreateAppIcon() => Draw(62, 38, 32, dim: false);
 
     private int GetIconSize()
     {
@@ -78,26 +84,30 @@ public sealed partial class TrayIcon : IDisposable
             return IntPtr.Zero;
         }
         if (msg == taskbarCreated && taskbarCreated != 0) { added = false; Notify(NIM_ADD); } // Explorer restarted
+        if (msg == 0x001A /* WM_SETTINGCHANGE */ && lParam != IntPtr.Zero && Marshal.PtrToStringUni(lParam) == "ImmersiveColorSet")
+            ColorSetChanged?.Invoke();
         return DefSubclassProc(h, msg, wParam, lParam);
     }
 
     private void ShowMenu()
     {
+        var items = MenuItems?.Invoke() ?? [];
         var menu = CreatePopupMenu();
-        AppendMenuW(menu, 0, MenuShow, "Show Remote Stats");
-        AppendMenuW(menu, 0x800 /* MF_SEPARATOR */, 0, null);
-        AppendMenuW(menu, 0, MenuQuit, "Quit");
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (items[i].Run is null) AppendMenuW(menu, 0x800 /* MF_SEPARATOR */, 0, null);
+            else AppendMenuW(menu, 0, MenuFirst + i, items[i].Text.Replace("&", "&&"));
+        }
         GetCursorPos(out var pt);
         SetForegroundWindow(hwnd); // required so the menu closes when focus leaves
         int cmd = TrackPopupMenu(menu, 0x0100 /* TPM_RETURNCMD */ | 0x0002 /* TPM_RIGHTBUTTON */, pt.X, pt.Y, 0, hwnd, IntPtr.Zero);
         DestroyMenu(menu);
-        if (cmd == MenuShow) Activated?.Invoke();
-        else if (cmd == MenuQuit) QuitRequested?.Invoke();
+        if (cmd >= MenuFirst && cmd - MenuFirst < items.Count) items[cmd - MenuFirst].Run?.Invoke();
     }
 
-    /// Two rounded vertical bars on a transparent background: CPU (blue) and RAM (green).
-    /// Negative values draw empty tracks (not connected).
-    private static IntPtr Draw(double cpu, double ram, int size)
+    /// Two rounded vertical bars on a transparent background: CPU (blue) and RAM (green),
+    /// both grey when dim. Negative values draw empty tracks (not connected).
+    private static IntPtr Draw(double cpu, double ram, int size, bool dim)
     {
         var pixels = new uint[size * size];
         int gap = Math.Max(1, size / 8), barW = (size - gap * 3) / 2, top = gap, bottom = size - gap;
@@ -114,8 +124,8 @@ public sealed partial class TrayIcon : IDisposable
                     pixels[y * size + x] = y >= bottom - fill ? color : 0x66808080u; // track: translucent gray
                 }
         }
-        Bar(gap, cpu, 0xFF3B82F6u);                 // blue
-        Bar(gap * 2 + barW, ram, 0xFF22C55Eu);      // green
+        Bar(gap, cpu, dim ? 0xFF8A8A8Au : 0xFF3B82F6u);            // blue
+        Bar(gap * 2 + barW, ram, dim ? 0xFF8A8A8Au : 0xFF22C55Eu); // green
 
         var header = new BITMAPINFOHEADER
         {
