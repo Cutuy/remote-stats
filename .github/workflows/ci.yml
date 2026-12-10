@@ -10,8 +10,9 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - run: make macos
-      - run: ./scripts/test-macos.sh
+      - run: make server test
+      - run: make mac-client
+      - run: ./clients/macos/test.sh
   windows-decoder:
     runs-on: ubuntu-latest
     steps:
@@ -19,7 +20,7 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
-      - run: dotnet test windows/RemoteStats.Tests
+      - run: dotnet test clients/windows/RemoteStats.Tests
   windows:
     runs-on: windows-latest
     strategy:
@@ -34,7 +35,7 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
-      - run: dotnet publish windows/RemoteStats/RemoteStats.csproj -c Release -r ${{ matrix.rid }} -p:Platform=${{ matrix.platform }} -o out/${{ matrix.rid }}
+      - run: dotnet publish clients/windows/RemoteStats/RemoteStats.csproj -c Release -r ${{ matrix.rid }} -p:Platform=${{ matrix.platform }} -o out/${{ matrix.rid }}
       - uses: actions/upload-artifact@v4
         with:
           name: RemoteStats-${{ matrix.rid }}

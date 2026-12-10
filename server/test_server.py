@@ -1,4 +1,5 @@
-"""Linux integration tests: real procfs, bounded streams, reconnect, load accuracy."""
+"""Collector integration tests on the host OS (Linux or macOS): real metrics, bounded streams,
+reconnect, load accuracy. OS-specific checks are skipped elsewhere."""
 import os
 from pathlib import Path
 import signal
@@ -10,6 +11,7 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+LINUX = sys.platform.startswith('linux')
 SIZE = 1024
 
 def frame(sock):
@@ -24,7 +26,20 @@ def frame(sock):
 def u32(b, offset): return struct.unpack_from('<I', b, offset)[0]
 def u64(b, offset): return struct.unpack_from('<Q', b, offset)[0]
 
-@unittest.skipUnless(sys.platform.startswith('linux'), 'requires Linux procfs')
+def cpu_seconds(pid):
+    if LINUX:
+        fields=Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
+        return (int(fields[11])+int(fields[12]))/os.sysconf('SC_CLK_TCK')
+    out=subprocess.run(['ps','-o','time=','-p',str(pid)],capture_output=True,text=True,check=True).stdout.strip()
+    minutes,seconds=out.split(':')[-2:]
+    return int(minutes)*60+float(seconds)
+
+linux_only=unittest.skipUnless(LINUX,'Linux-specific')
+# macOS keeps growing a paused loopback reader's receive buffer (SO_RCVBUF is not a cap),
+# so the reader never pushes back and the collector's queue stays empty: nothing to test.
+needs_bounded_reader=unittest.skipUnless(LINUX,'macOS auto-tunes the paused reader buffer')
+
+@unittest.skipUnless(LINUX or sys.platform=='darwin', 'requires Linux or macOS')
 class CollectorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -74,6 +89,7 @@ class CollectorTests(unittest.TestCase):
             self.assertGreater(u64(second,8),u64(b,8))
             self.assertGreater(u64(second,16),u64(b,16))
 
+    @linux_only
     def test_kernel_hybrid_topology(self):
         expected={}
         for pmu,kind in [('cpu_core',1),('cpu_atom',2)]:
@@ -95,6 +111,21 @@ class CollectorTests(unittest.TestCase):
                 topology=Path(f'/sys/devices/system/cpu/cpu{cpu}/topology')
                 physical[kind].add(((topology/'physical_package_id').read_text().strip(),(topology/'core_id').read_text().strip()))
         self.assertEqual(struct.unpack_from('<HH',b,380),(len(physical[1]),len(physical[2])))
+
+    @unittest.skipUnless(sys.platform=='darwin','macOS-specific')
+    def test_apple_perf_levels(self):
+        def sysctl(name):
+            r=subprocess.run(['sysctl','-n',name],capture_output=True,text=True)
+            return int(r.stdout) if r.returncode==0 and r.stdout.strip() else None
+        with self.connect() as sock:
+            b=frame(sock)
+        kinds=[struct.unpack_from('<H',b,216+2*i)[0]>>14 for i in range(u32(b,344))]
+        self.assertEqual(len(kinds),u32(b,28))
+        if sysctl('hw.nperflevels')!=2:
+            self.assertEqual(set(kinds),{0}); return
+        self.assertEqual(kinds.count(1),sysctl('hw.perflevel0.logicalcpu'))
+        self.assertEqual(kinds.count(2),sysctl('hw.perflevel1.logicalcpu'))
+        self.assertEqual(struct.unpack_from('<HH',b,380),(sysctl('hw.perflevel0.physicalcpu'),sysctl('hw.perflevel1.physicalcpu')))
 
     def test_cpu_load_is_one_core_percent(self):
         busy=subprocess.Popen([sys.executable,'-c','while True: pass'])
@@ -129,6 +160,7 @@ class CollectorTests(unittest.TestCase):
         s.settimeout(3);s.connect(('127.0.0.1',self.port))
         return s
 
+    @needs_bounded_reader
     def test_paused_reader_gets_latest_not_backlog(self):
         with self.slow_reader() as s:
             frame(s);time.sleep(3)  # six intervals without reading
@@ -137,6 +169,7 @@ class CollectorTests(unittest.TestCase):
             # Only what already sat in the client's own receive buffer; the old collector queued all six.
             self.assertLessEqual(stale,2)
 
+    @needs_bounded_reader
     def test_stalled_reader_is_dropped(self):
         with self.slow_reader() as s:
             frame(s);time.sleep(12)  # stall limit is 10 s at a 500 ms interval
@@ -145,13 +178,10 @@ class CollectorTests(unittest.TestCase):
 
     def test_no_clients_no_sampling(self):
         time.sleep(.7)  # Let the final client disconnect be observed.
-        stat=Path(f'/proc/{self.server.pid}/stat')
-        def ticks():
-            fields=stat.read_text().rsplit(')',1)[1].split()
-            return int(fields[11])+int(fields[12])
-        before=ticks();time.sleep(1.2)
-        self.assertLessEqual(ticks()-before,1)
+        before=cpu_seconds(self.server.pid);time.sleep(1.2)
+        self.assertLessEqual(cpu_seconds(self.server.pid)-before,0.01)
 
+    @linux_only
     def test_truncated_comm_uses_executable_name(self):
         # comm keeps 15 bytes; the published name should be the full executable basename.
         import shutil, tempfile
@@ -179,6 +209,7 @@ class CollectorTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp)
 
+    @linux_only  # macOS has no 127.0.0.2 without an alias
     def test_extra_bind_address(self):
         # Two listeners (loopback twice-over via 127.0.0.2) serve the same frames.
         with socket.socket() as probe:

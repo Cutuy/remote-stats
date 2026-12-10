@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
-cd "$(dirname "$0")/.."
-./scripts/build-macos.sh
+cd "$(dirname "$0")/../.."
+./clients/macos/build.sh
 app="$HOME/Applications/Remote Stats.app"
 agent="$HOME/Library/LaunchAgents/com.cutuy.remote-stats.plist"
 launchctl bootout "gui/$(id -u)/com.cutuy.remote-stats" 2>/dev/null || true

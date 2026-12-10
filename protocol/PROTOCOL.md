@@ -33,7 +33,7 @@ encryption and access control).
 | 140 | u32 | Flags: bit 0 means interval deltas are ready |
 | 144 | u64 | Collector wall duration, microseconds |
 | 152 | char[64] | NUL-padded hostname (max 63 bytes) |
-| 216 | u16[64] | Bits 0–13: logical CPU percent × 100; bits 14–15: class (0 unknown, 1 P, 2 E, 3 offline). Slots correspond to Linux CPU IDs 0–63 |
+| 216 | u16[64] | Bits 0–13: logical CPU percent × 100; bits 14–15: class (0 unknown, 1 P, 2 E, 3 offline). Slots correspond to OS CPU IDs 0–63 (Linux CPU ID, macOS logical CPU ID) |
 | 344 | u32 | Highest encoded CPU ID + 1, max 64; offline holes have class 3 |
 | 348,352 | u32 each | User, system CPU percent × 1000 |
 | 356,364,372 | u64 each | MemFree, Cached, Buffers bytes |
@@ -49,7 +49,7 @@ Each 64-byte slot contains:
 | 0 | u32 | PID (0 indicates an unused slot) |
 | 4 | u32 | CPU percent × 1000; 100% = one logical CPU |
 | 8 | u64 | Resident memory bytes (RSS) |
-| 16 | u64 | Process start time in boot ticks, protects against PID reuse |
+| 16 | u64 | Opaque process start time (Linux: boot ticks; macOS: µs since epoch); with the PID it protects against PID reuse |
 | 24 | char[40] | NUL-padded process comm, max 39 bytes |
 
 Process names start from `comm` in `/proc/PID/stat`, never full command lines (which
@@ -79,7 +79,8 @@ The first frame after an idle period is a warmup sample (flag 0).
   O(processes × K) top selection, reusable process buffers. No threads/subprocesses in
   the collector, no sampling with no clients. Sampling never waits for a client.
 - Delivery is latest-wins per client (a mailbox, not a queue). A frame is sent only
-  when the client's previous frame has been acknowledged (`SIOCOUTQ` is 0); otherwise
+  when the client's previous frame has been acknowledged (Linux `SIOCOUTQ`, macOS
+  `SO_NWRITE` is 0); otherwise
   the newest sample replaces the undelivered one and is retried every 100 ms. A stalled
   path (sleep, VPN re-route, frozen reader) therefore never builds a backlog of old
   frames: when it recovers, the next frame is current. A client that cannot take a
@@ -111,3 +112,26 @@ V1 clients must be upgraded before the V2 server; they reject version 2 rather
 than misinterpreting tagged CPU values. The updated client accepts both versions.
 The frame is still exactly 1024 bytes and does not add collection-time sysfs reads.
 Kernel hybrid documentation: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/tools/perf/Documentation/intel-hybrid.txt
+
+## macOS collector
+
+Same frame and delivery; only the sources differ (`server/macos/collector.c`):
+
+- CPU: `host_processor_info` per-CPU ticks (user+nice, system, idle). Classes come from
+  each `IODeviceTree:/cpus` node's `cluster-type` (`P` → class 1, `E`/`M` → class 2),
+  accepted only if the counts match `hw.perflevel0/1.logicalcpu`; physical counts are
+  `hw.perflevelN.physicalcpu`.
+- Memory: `hw.memsize`; available = total − (internal − purgeable + wired + compressed)
+  pages, as Activity Monitor's Memory Used. MemFree = free − speculative; Cached = file
+  backed + purgeable; Buffers = 0. Swap from `vm.swapusage`.
+- Network: 64-bit `NET_RT_IFLIST2` counters of Ethernet-type `en*` interfaces (wired,
+  Wi-Fi, Thunderbolt); skips bridges, `utun`, `awdl`/`llw`, VM and internal links.
+- Disk: bytes read/written of every `IOBlockStorageDriver` (physical disks and mounted
+  disk images; APFS volumes are not counted twice).
+- Root capacity: `/System/Volumes/Data`. Uptime: `kern.boottime`.
+- Processes: `proc_listallpids` + `PROC_PIDTASKALLINFO` (Mach time converted with
+  `mach_timebase_info`). Names are `p_name` (32 bytes), or the executable basename when
+  that is full; other human users' processes get `@user` (not the console user's).
+  Without root only the caller's processes are readable, hence the LaunchDaemon.
+- No `IP_FREEBIND`: a Tailscale address that is not up yet fails to bind, and launchd
+  restarts the collector until it does.
